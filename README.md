@@ -13,14 +13,14 @@ Role-based authorization package for Node.js, ported from [Meteor roles](https:/
 ## Installation
 
 ```bash
-npm install nodejs-roles
+npm install @bluehive-health/nodejs-roles mongodb
 ```
 
 ## Quick Start
 
 ```javascript
 const { MongoClient } = require('mongodb');
-const Roles = require('nodejs-roles');
+const Roles = require('@bluehive-health/nodejs-roles');
 
 async function main() {
   const client = new MongoClient('mongodb://localhost:27017');
@@ -69,7 +69,7 @@ async function main() {
 
 - `getScopesForUserAsync(user, roles)` - Get scopes for user with roles
 - `renameScopeAsync(oldName, newName)` - Rename a scope
-- `removeScopeAsync(name)` - Remove a scope
+- `removeScopeAsync(name, { session }?)` - Remove a scope
 
 ### Other Methods
 
@@ -120,6 +120,40 @@ Many methods accept an `options` object with additional parameters:
 
 - `onlyAssigned`: Boolean - Return only directly assigned roles, not inherited (default: false)
 - `fullObjects`: Boolean - Return full objects instead of just names (default: false)
+
+## Active grants for specific scopes
+
+Use `getActiveRoleAssignmentsAsync` when the caller must hold a current grant in an exact scope. Each assignment produces a user ID, its scope and deduplicated role names. The method reads from the primary, accepts legacy string and object roles, and includes stored inherited roles. It does not load user profiles. Check application membership separately.
+
+```js
+const grants = await roles.getActiveRoleAssignmentsAsync({
+  scopes: ['workspace-a', 'workspace-b'],
+  userIds: ['alice'],
+});
+const canEdit = grants.some(grant =>
+  grant.scope === 'workspace-a' && grant.roles.includes('writer')
+);
+```
+
+- `scopes` is required. Include `null` explicitly to request global grants. Missing scope fields never match. The existing `userIsInRoleAsync` method retains its global fallback.
+- Omitting `userIds` selects all assigned users within the requested scopes. An empty array for either selector returns no grants. Build both selectors from authorized identifiers.
+- A missing or null lifecycle field preserves the legacy active state. When present, `accepted` and `active` must be true, `disabled` must be false and both deletion and revocation dates must be absent or null. Allowed statuses are `active`, `accepted` and `verified`. Allowed visibility values are `active`, `visible`, `private` and `public`.
+
+Pass a MongoDB client session to the assignment methods when a membership change and its grants must commit together. Use the same client for the database and session. The application controls commit and rollback.
+
+```js
+await client.withSession(session => session.withTransaction(async () => {
+  await roles.addUsersToRolesAsync('alice', 'writer', { scope: 'workspace-a', session });
+  const grants = await roles.getActiveRoleAssignmentsAsync({
+    scopes: ['workspace-a'], userIds: ['alice'], session,
+  });
+  if (!grants.some(row => row.roles.includes('writer'))) throw new Error('Missing writer grant');
+}));
+```
+
+## Running the tests
+
+Run `npm ci` and `npm test` with Node.js 24 or later. Set `ROLES_TEST_MONGODB_URI` to an isolated MongoDB replica set to exercise transactions. The default is a local MongoDB instance. Each test suite creates and drops its own randomly named database. The transaction test skips standalone servers.
 
 ## Database Schema
 

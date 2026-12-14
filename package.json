@@ -7,7 +7,7 @@
     "url": "https://github.com/bluehive-health/nodejs-roles.git"
   },
   "scripts": {
-    "test": "node test.js",
+    "test": "node test.js && node --test assignments.test.js",
     "example": "node example.js"
   },
   "keywords": [
@@ -19,7 +19,7 @@
   "author": "",
   "license": "BSD",
   "description": "Role-based authorization package for Node.js, ported from Meteor roles",
-  "dependencies": {
-    "mongodb": "^6.19.0"
+  "devDependencies": {
+    "mongodb": "7.10.0"
   }
 }
