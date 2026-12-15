@@ -1,17 +1,13 @@
 const { MongoClient } = require('mongodb');
 const assert = require('node:assert/strict');
 const Roles = require('./index');
+const { randomUUID } = require('node:crypto');
 
 async function test() {
-  // Use in-memory MongoDB for testing, or connect to a real one
-  const client = new MongoClient('mongodb://localhost:27017');
+  const client = new MongoClient(process.env.ROLES_TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017');
+  const db = client.db(`roles_test_${randomUUID()}`);
+  await client.connect();
   try {
-    await client.connect();
-    const db = client.db('test_roles');
-
-    // Clean up
-    await db.collection('roles').deleteMany({});
-    await db.collection('role-assignment').deleteMany({});
 
     const roles = new Roles(db);
 
@@ -94,15 +90,20 @@ async function test() {
     assert.equal(await roles.userIsInRoleAsync('user456', null, 'scope1'), false);
 
     console.log('Test completed successfully!');
-  } catch (error) {
-    console.error('Test failed:', error);
   } finally {
-    await client.close();
+    try {
+      await db.dropDatabase();
+    } finally {
+      await client.close();
+    }
   }
 }
 
 if (require.main === module) {
-  test();
+  test().catch((error) => {
+    console.error('Test failed:', error);
+    process.exitCode = 1;
+  });
 }
 
 module.exports = test;

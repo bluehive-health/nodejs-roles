@@ -13,14 +13,14 @@ Role-based authorization package for Node.js, ported from [Meteor roles](https:/
 ## Installation
 
 ```bash
-npm install nodejs-roles
+npm install @bluehive-health/nodejs-roles mongodb
 ```
 
 ## Quick Start
 
 ```javascript
 const { MongoClient } = require('mongodb');
-const Roles = require('nodejs-roles');
+const Roles = require('@bluehive-health/nodejs-roles');
 
 async function main() {
   const client = new MongoClient('mongodb://localhost:27017');
@@ -69,7 +69,7 @@ async function main() {
 
 - `getScopesForUserAsync(user, roles)` - Get scopes for user with roles
 - `renameScopeAsync(oldName, newName)` - Rename a scope
-- `removeScopeAsync(name)` - Remove a scope
+- `removeScopeAsync(name, { session }?)` - Remove a scope
 
 ### Other Methods
 
@@ -120,6 +120,46 @@ Many methods accept an `options` object with additional parameters:
 
 - `onlyAssigned`: Boolean - Return only directly assigned roles, not inherited (default: false)
 - `fullObjects`: Boolean - Return full objects instead of just names (default: false)
+
+## Active grants for specific scopes
+
+Use `getActiveRoleAssignmentsAsync` when the caller must hold a current grant in an exact scope. Each assignment produces a user ID, its scope and deduplicated role names. The method reads from the primary, accepts legacy string and object roles, and includes stored inherited roles. It does not load user profiles. Check application membership separately.
+
+```js
+const grants = await roles.getActiveRoleAssignmentsAsync({
+  scopes: ['workspace-a', 'workspace-b'],
+  userIds: ['alice'],
+});
+const canEdit = grants.some(grant =>
+  grant.scope === 'workspace-a' && grant.roles.includes('writer')
+);
+```
+
+- `scopes` is required. Include `null` explicitly to request global grants. Missing scope fields never match. The existing `userIsInRoleAsync` method retains its global fallback.
+- Omitting `userIds` selects all assigned users within the requested scopes. An empty array for either selector returns no grants. Build both selectors from authorized identifiers.
+- A missing or null lifecycle field preserves the legacy active state. When present, `accepted` and `active` must be true, `disabled` must be false and both deletion and revocation dates must be absent or null. Allowed statuses are `active`, `accepted` and `verified`. Allowed visibility values are `active`, `visible`, `private` and `public`.
+- The legacy role, user and scope checks apply these same lifecycle rules. A malformed identity or missing scope cannot act as a global grant. An explicitly global role still participates in legacy lookups unless you select `onlyScoped`.
+- Pass `includeAssigned: true` to receive each row's `assigned` list alongside its effective `roles`. Display assigned roles in an editor to avoid turning inherited permissions into independent grants. Always authorize using the effective grants and a current membership.
+
+A first-time signup or listing claim can call `hasScopedAssignmentHistoryAsync({ userId, scope, session })` to stop automatic provisioning when a prior grant exists. It checks the primary and returns a boolean. It deliberately counts revoked, pending and ambiguous records. Use the result only to deny or require review. Never treat it as proof of access. Check it in the same transaction that serializes membership changes. An explicit grant operation can still add a new assignment for a person with previous, inactive grants.
+
+Pass a MongoDB client session to the assignment methods when a membership change and its grants must commit together. Use the same client for the database and session. The application controls commit and rollback.
+
+```js
+await client.withSession(session => session.withTransaction(async () => {
+  await roles.addUsersToRolesAsync('alice', 'writer', { scope: 'workspace-a', session });
+  const grants = await roles.getActiveRoleAssignmentsAsync({
+    scopes: ['workspace-a'], userIds: ['alice'], session,
+  });
+  if (!grants.some(row => row.roles.includes('writer'))) throw new Error('Missing writer grant');
+}));
+```
+
+Use `setUserRolesAsync` with a session for hierarchical changes. For an editor that already supplies an authorized flat permission list, use `replaceScopedRoleAssignmentsAsync({ userId, scope, roleIds, session })` inside a transaction. This replaces only that user's active grants in a single non-null scope. An empty array removes them. It never expands parent roles. The caller must check current permissions, validate each project role, serialize conflicting membership changes and update the membership with the same session. Retired rows and unrelated grants remain intact. A unique-index conflict aborts the operation.
+
+## Running the tests
+
+Run `npm ci` and `npm test` with Node.js 24 or later. Set `ROLES_TEST_MONGODB_URI` to an isolated MongoDB replica set to exercise transactions. The default is a local MongoDB instance. Each test suite creates and drops its own randomly named database. The transaction test skips standalone servers.
 
 ## Database Schema
 

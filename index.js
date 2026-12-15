@@ -1,4 +1,50 @@
-const { MongoClient } = require('mongodb');
+// Match scalar legacy fields only. An array containing an allowed value must
+// not turn a malformed or revoked assignment into an active one.
+const allowedList = values => ({ $in: values, $not: { $type: 'array' } });
+const allowed = (...values) => allowedList(values);
+const isId = value => typeof value === 'string' && value.length > 0 && value.trim() === value;
+
+const primaryRead = { readPreference: 'primary' };
+
+// A null selector also matches missing fields. All grant reads must agree on
+// membership lifecycle and exact, single-valued identities, even in anyScope mode.
+function activeSelector(scopes, userIds) {
+  return {
+    user: { $not: { $type: 'array' } },
+    'user._id': userIds ? allowedList([...new Set(userIds)]) : { $type: 'string', $ne: '', $not: { $type: 'array' } },
+    scope: scopes
+      ? { $exists: true, ...allowedList([...new Set(scopes)]) }
+      : { $type: ['string', 'null'], $ne: '', $not: { $type: 'array' } },
+    accepted: allowed(null, true),
+    active: allowed(null, true),
+    disabled: allowed(null, false),
+    status: allowed(null, 'active', 'accepted', 'verified'),
+    visibility: allowed(null, 'active', 'visible', 'private', 'public'),
+    deletedAt: allowed(null),
+    revokedAt: allowed(null),
+  };
+}
+
+function inheritedMatch(roles) {
+  return { $elemMatch: { _id: allowedList(roles.filter(isId)) } };
+}
+
+function legacyScopes(options) {
+  if (options.anyScope) return undefined;
+  return options.onlyScoped ? [options.scope] : [options.scope, null];
+}
+
+function roleNames(row, directOnly = false) {
+  const names = new Set();
+  const primary = Array.isArray(row.role) ? row.role : [row.role];
+  const inherited = !directOnly && Array.isArray(row.inheritedRoles) ? row.inheritedRoles : [];
+  const legacy = Array.isArray(row.roles) ? row.roles : [];
+  for (const entry of [...primary, ...inherited, ...legacy]) {
+    const name = typeof entry === 'string' ? entry : entry?._id;
+    if (isId(name)) names.add(name);
+  }
+  return [...names];
+}
 
 class Roles {
   constructor(db) {
@@ -142,7 +188,75 @@ class Roles {
   }
 
   /**
-   * Add users to roles.
+   * Read active grants for exactly the requested scopes. Global grants are
+   * included only for an explicit null scope. No membership is implied.
+   * @param {{scopes: Array<string|null>, userIds?: string[], session?: object, includeAssigned?: boolean}} options
+   * @returns {Promise<Array<{userId: string, scope: string|null, roles: string[], assigned?: string[]}>>}
+   */
+  async getActiveRoleAssignmentsAsync({ scopes, userIds, session, includeAssigned = false } = {}) {
+    if (!Array.isArray(scopes)) throw new TypeError('scopes must be an array');
+    for (const scope of scopes) this._checkScopeName(scope);
+    if (userIds !== undefined && (!Array.isArray(userIds) || !userIds.every(isId))) {
+      throw new TypeError('userIds must be an array of nonempty strings');
+    }
+    if (!scopes.length || userIds?.length === 0) return [];
+
+    const rows = await this.roleAssignmentCollection.find(activeSelector(scopes, userIds), {
+      projection: { _id: 0, 'user._id': 1, scope: 1, role: 1, inheritedRoles: 1, roles: 1 },
+      readPreference: 'primary',
+      session,
+    }).toArray();
+
+    const result = [];
+    for (const row of rows) {
+      const userId = row.user?._id;
+      const roles = roleNames(row);
+      if (isId(userId) && roles.length) {
+        const grant = { userId, scope: row.scope, roles };
+        if (includeAssigned) grant.assigned = roleNames(row, true);
+        result.push(grant);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Deny-only check for first-time provisioning. Even a revoked or
+   * ambiguous match means a person must review the earlier assignment.
+   * Never use this result to grant access or infer active membership.
+   * @param {{scope: string, userId: string, session?: object}} options
+   * @returns {Promise<boolean>}
+   */
+  async hasScopedAssignmentHistoryAsync({ scope, userId, session } = {}) {
+    if (!isId(scope) || !isId(userId)) throw new TypeError('A scope and user ID are required');
+    const existing = await this.roleAssignmentCollection.findOne(
+      { scope, 'user._id': userId },
+      { ...primaryRead, projection: { _id: 1 }, session }
+    );
+    return Boolean(existing);
+  }
+
+  /**
+   * Replace an explicit, already authorized permission set in one workspace.
+   * Accepts a flat permission list, without expanding the role hierarchy.
+   * The caller must validate the project, authorization and selected grants
+   * inside the same transaction. Pass [] to remove active grants.
+   * @param {{scope: string, userId: string, roleIds: string[], session: object}} options
+   */
+  async replaceScopedRoleAssignmentsAsync({ scope, userId, roleIds, session } = {}) {
+    if (!isId(scope) || !isId(userId) || !Array.isArray(roleIds) || !roleIds.every(isId)) {
+      throw new TypeError('An exact scope, user and list of role names are required');
+    }
+    if (session?.inTransaction?.() !== true) throw new Error('An active transaction is required');
+    const entries = [...new Set(roleIds)].map(id => ({
+      user: { _id: userId }, scope, role: { _id: id }, inheritedRoles: [{ _id: id }],
+    }));
+    await this.roleAssignmentCollection.deleteMany(activeSelector([scope], [userId]), { session });
+    if (entries.length) await this.roleAssignmentCollection.insertMany(entries, { session });
+  }
+
+  /**
+   * Add users to roles. Pass options.session to use a caller-owned transaction.
    * @param {string|string[]} users User ID(s)
    * @param {string|string[]} roles Role name(s)
    * @param {Object|string} [options] Options or scope
@@ -172,31 +286,34 @@ class Roles {
     this._checkScopeName(options.scope);
 
     const scope = options.scope || null;
+    const { session } = options;
 
-    // Check if assignment already exists
+    if (!isId(userId)) throw new TypeError('A user ID is required');
+    // Check if an active assignment already exists
     const existing = await this.roleAssignmentCollection.findOne({
-      'user._id': userId,
+      ...activeSelector([scope], [userId]),
       'role._id': roleName,
-      scope
-    });
+    }, { ...primaryRead, projection: { _id: 1 }, session });
 
     if (existing) return;
 
     // Get the role document
-    const role = await this.rolesCollection.findOne({ _id: roleName });
+    const role = await this.rolesCollection.findOne(
+      { _id: roleName }, { projection: { _id: 1, 'children._id': 1 }, session }
+    );
     if (!role) {
       throw new Error(`Role '${roleName}' does not exist.`);
     }
 
     // Get inherited roles
-    const inheritedRoles = await this._getInheritedRoleNamesAsync(role);
+    const inheritedRoles = await this._getInheritedRoleNamesAsync(role, session);
 
     await this.roleAssignmentCollection.insertOne({
       role: { _id: roleName },
       user: { _id: userId },
       scope,
       inheritedRoles: inheritedRoles.map(r => ({ _id: r }))
-    });
+    }, { session });
   }
 
   /**
@@ -205,7 +322,7 @@ class Roles {
    * @returns {Promise<string[]>}
    * @private
    */
-  async _getInheritedRoleNamesAsync(role) {
+  async _getInheritedRoleNamesAsync(role, session) {
     const inherited = new Set([role._id]);
 
     const processRole = async (r) => {
@@ -213,7 +330,9 @@ class Roles {
         for (const child of r.children) {
           if (!inherited.has(child._id)) {
             inherited.add(child._id);
-            const childRole = await this.rolesCollection.findOne({ _id: child._id });
+            const childRole = await this.rolesCollection.findOne(
+              { _id: child._id }, { projection: { _id: 1, 'children._id': 1 }, session }
+            );
             if (childRole) {
               await processRole(childRole);
             }
@@ -254,19 +373,12 @@ class Roles {
       userId = user;
     }
 
-    if (!userId) return false;
-    if (typeof userId !== 'string') return false;
-
-    const query = {
-      'user._id': userId,
-      'inheritedRoles._id': { $in: roles }
-    };
-
-    if (!options.anyScope) {
-      query.scope = { $in: [options.scope, null] };
-    }
-
-    const count = await this.roleAssignmentCollection.countDocuments(query, { limit: 1 });
+    if (!isId(userId)) return false;
+    const query = activeSelector(legacyScopes(options), [userId]);
+    query.inheritedRoles = inheritedMatch(roles);
+    const count = await this.roleAssignmentCollection.countDocuments(query, {
+      ...primaryRead, limit: 1, session: options.session,
+    });
     return count > 0;
   }
 
@@ -289,25 +401,19 @@ class Roles {
       ...options
     };
 
-    const query = { 'user._id': userId };
-
-    if (!options.anyScope) {
-      query.scope = { $in: [options.scope] };
-      if (!options.onlyScoped) {
-        query.scope.$in.push(null);
-      }
-    }
-
-    const assignments = await this.roleAssignmentCollection.find(query).toArray();
+    if (!isId(userId)) return [];
+    this._checkScopeName(options.scope);
+    const query = activeSelector(legacyScopes(options), [userId]);
+    const assignments = await this.roleAssignmentCollection.find(query, {
+      ...primaryRead, session: options.session,
+      projection: { _id: 0, 'role._id': 1, ...(!options.onlyAssigned && { 'inheritedRoles._id': 1 }) },
+    }).toArray();
     const roles = new Set();
-
     for (const assignment of assignments) {
-      if (options.onlyAssigned) {
-        roles.add(assignment.role._id);
-      } else {
-        roles.add(assignment.role._id);
+      if (isId(assignment.role?._id)) roles.add(assignment.role._id);
+      if (!options.onlyAssigned && Array.isArray(assignment.inheritedRoles)) {
         for (const inherited of assignment.inheritedRoles) {
-          roles.add(inherited._id);
+          if (isId(inherited?._id)) roles.add(inherited._id);
         }
       }
     }
@@ -344,16 +450,11 @@ class Roles {
     this._checkRoleName(roleName);
     this._checkScopeName(options.scope);
 
-    const query = {
-      'user._id': userId,
-      'role._id': roleName
-    };
+    if (!isId(userId)) throw new TypeError('A user ID is required');
+    const query = activeSelector([options.scope], [userId]);
+    query['role._id'] = roleName;
 
-    if (options.scope !== undefined) {
-      query.scope = options.scope;
-    }
-
-    await this.roleAssignmentCollection.deleteMany(query);
+    await this.roleAssignmentCollection.deleteMany(query, { session: options.session });
   }
 
   /**
@@ -367,13 +468,11 @@ class Roles {
     users = Array.isArray(users) ? users : [users];
     roles = Array.isArray(roles) ? roles : [roles];
 
+    this._checkScopeName(options.scope);
+    if (!users.every(isId) || !roles.every(isId)) throw new TypeError('User and role IDs are required');
     for (const userId of users) {
-      // Remove existing roles
-      const removeQuery = { 'user._id': userId };
-      if (options.scope !== undefined) {
-        removeQuery.scope = options.scope;
-      }
-      await this.roleAssignmentCollection.deleteMany(removeQuery);
+      const removeQuery = activeSelector([options.scope], [userId]);
+      await this.roleAssignmentCollection.deleteMany(removeQuery, { session: options.session });
 
       // Add new roles
       if (roles.length > 0) {
@@ -542,19 +641,13 @@ class Roles {
 
     roles = Array.isArray(roles) ? roles : [roles];
 
-    const selector = {
-      'inheritedRoles._id': { $in: roles }
-    };
-
-    if (!options.anyScope) {
-      selector.scope = { $in: [options.scope] };
-      if (!options.onlyScoped) {
-        selector.scope.$in.push(null);
-      }
-    }
-
-    const assignments = await this.roleAssignmentCollection.find(selector).toArray();
-    const userIds = [...new Set(assignments.map(a => a.user._id))];
+    this._checkScopeName(options.scope);
+    const selector = activeSelector(legacyScopes(options));
+    selector.inheritedRoles = inheritedMatch(roles);
+    const assignments = await this.roleAssignmentCollection.find(selector, {
+      ...primaryRead, session: options.session, projection: { _id: 0, 'user._id': 1 },
+    }).toArray();
+    const userIds = [...new Set(assignments.map(a => a.user._id).filter(isId))];
 
     return userIds;
   }
@@ -620,11 +713,12 @@ class Roles {
   /**
    * Remove a scope
    * @param {string} name
+   * @param {{session?: object}} [options]
    */
-  async removeScopeAsync(name) {
+  async removeScopeAsync(name, { session } = {}) {
     this._checkScopeName(name);
 
-    await this.roleAssignmentCollection.deleteMany({ scope: name });
+    await this.roleAssignmentCollection.deleteMany({ scope: name }, { session });
   }
 
   /**
@@ -645,20 +739,14 @@ class Roles {
   async getScopesForUserAsync(user, roles) {
     const userId = typeof user === 'string' ? user : user._id;
 
-    if (!userId) return [];
-
-    const selector = {
-      'user._id': userId,
-      scope: { $ne: null }
-    };
-
-    if (roles) {
-      roles = Array.isArray(roles) ? roles : [roles];
-      selector['inheritedRoles._id'] = { $in: roles };
-    }
-
-    const assignments = await this.roleAssignmentCollection.find(selector, { projection: { scope: 1 } }).toArray();
-    const scopes = [...new Set(assignments.map(a => a.scope))];
+    if (!isId(userId)) return [];
+    const selector = activeSelector(undefined, [userId]);
+    selector.scope = { $type: 'string', $not: { $type: 'array' } };
+    if (roles) selector.inheritedRoles = inheritedMatch(Array.isArray(roles) ? roles : [roles]);
+    const assignments = await this.roleAssignmentCollection.find(selector, {
+      ...primaryRead, projection: { _id: 0, scope: 1 },
+    }).toArray();
+    const scopes = [...new Set(assignments.map(a => a.scope).filter(isId))];
 
     return scopes;
   }
