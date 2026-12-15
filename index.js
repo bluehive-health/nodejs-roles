@@ -221,6 +221,22 @@ class Roles {
   }
 
   /**
+   * Deny-only check for first-time provisioning. Even a revoked or
+   * ambiguous match means a person must review the earlier assignment.
+   * Never use this result to grant access or infer active membership.
+   * @param {{scope: string, userId: string, session?: object}} options
+   * @returns {Promise<boolean>}
+   */
+  async hasScopedAssignmentHistoryAsync({ scope, userId, session } = {}) {
+    if (!isId(scope) || !isId(userId)) throw new TypeError('A scope and user ID are required');
+    const existing = await this.roleAssignmentCollection.findOne(
+      { scope, 'user._id': userId },
+      { ...primaryRead, projection: { _id: 1 }, session }
+    );
+    return Boolean(existing);
+  }
+
+  /**
    * Replace an explicit, already authorized permission set in one workspace.
    * Accepts a flat permission list, without expanding the role hierarchy.
    * The caller must validate the project, authorization and selected grants

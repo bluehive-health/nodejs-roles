@@ -141,6 +141,8 @@ const canEdit = grants.some(grant =>
 - The legacy role, user and scope checks apply these same lifecycle rules. A malformed identity or missing scope cannot act as a global grant. An explicitly global role still participates in legacy lookups unless you select `onlyScoped`.
 - Pass `includeAssigned: true` to receive each row's `assigned` list alongside its effective `roles`. Display assigned roles in an editor to avoid turning inherited permissions into independent grants. Always authorize using the effective grants and a current membership.
 
+A first-time signup or listing claim can call `hasScopedAssignmentHistoryAsync({ userId, scope, session })` to stop automatic provisioning when a prior grant exists. It checks the primary and returns a boolean. It deliberately counts revoked, pending and ambiguous records. Use the result only to deny or require review. Never treat it as proof of access. Check it in the same transaction that serializes membership changes. An explicit grant operation can still add a new assignment for a person with previous, inactive grants.
+
 Pass a MongoDB client session to the assignment methods when a membership change and its grants must commit together. Use the same client for the database and session. The application controls commit and rollback.
 
 ```js

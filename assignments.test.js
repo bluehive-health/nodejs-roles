@@ -103,6 +103,9 @@ test('assignments, inherited roles, reads and scope removal participate in calle
     await db.collection('roles').updateOne({ _id: 'reader' }, { $set: { children: [] } }, { session });
     await roles.addUsersToRolesAsync('alice', 'writer', { scope: scopes[0], session });
     await roles.addUsersToRolesAsync('alice', 'writer', { scope: scopes[0], session });
+    const history = { scope: scopes[0], userId: 'alice' };
+    assert.equal(await roles.hasScopedAssignmentHistoryAsync(history), false);
+    assert.equal(await roles.hasScopedAssignmentHistoryAsync({ ...history, session }), true);
     assert.deepEqual(await roles.getActiveRoleAssignmentsAsync({ scopes }), []);
     assert.deepEqual(await roles.getActiveRoleAssignmentsAsync({ scopes, session }), [
       { userId: 'alice', scope: scopes[0], roles: ['writer', 'reader'] },
@@ -180,6 +183,34 @@ test('the exact editor selection changes atomically without touching other grant
     assert.deepEqual(await read(), []);
     assert.deepEqual(await assignments.find().toArray(), unchanged);
   });
+});
+
+test('a provisioning guard sees historical grants but never authorizes them', async (t) => {
+  const query = { scope: 'workspace-a', userId: 'alice' };
+  const find = t.mock.method(roles.roleAssignmentCollection, 'findOne');
+  for (const input of [
+    undefined, { ...query, userId: ['alice'] }, { ...query, scope: null }, { ...query, scope: ' ' },
+  ]) await assert.rejects(roles.hasScopedAssignmentHistoryAsync(input), TypeError);
+  assert.equal(find.mock.callCount(), 0);
+
+  await assignments.insertMany([
+    assignment({ scope: null }), assignment({ scope: 'workspace-b' }), assignment({ user: { _id: 'bob' } }),
+  ]);
+  assert.equal(await roles.hasScopedAssignmentHistoryAsync(query), false);
+  const [, options] = find.mock.calls[0].arguments;
+  assert.deepEqual(options.projection, { _id: 1 });
+  assert.equal(options.readPreference, 'primary');
+  for (const state of [
+    { accepted: false }, { revokedAt: new Date() }, { deletedAt: new Date() },
+    { user: { _id: ['alice'] } }, { scope: ['workspace-a'] },
+  ]) {
+    const { insertedId } = await assignments.insertOne(assignment(state));
+    assert.equal(await roles.hasScopedAssignmentHistoryAsync(query), true);
+    assert.deepEqual(await roles.getRolesForUserAsync('alice', { scope: query.scope, onlyScoped: true }), []);
+    await assignments.deleteOne({ _id: insertedId });
+  }
+  await assignments.insertOne(assignment());
+  assert.equal(await roles.hasScopedAssignmentHistoryAsync(query), true);
 });
 
 test('a failed hierarchy change restores all active grants, including the original parent', async (t) => {
