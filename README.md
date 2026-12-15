@@ -138,6 +138,8 @@ const canEdit = grants.some(grant =>
 - `scopes` is required. Include `null` explicitly to request global grants. Missing scope fields never match. The existing `userIsInRoleAsync` method retains its global fallback.
 - Omitting `userIds` selects all assigned users within the requested scopes. An empty array for either selector returns no grants. Build both selectors from authorized identifiers.
 - A missing or null lifecycle field preserves the legacy active state. When present, `accepted` and `active` must be true, `disabled` must be false and both deletion and revocation dates must be absent or null. Allowed statuses are `active`, `accepted` and `verified`. Allowed visibility values are `active`, `visible`, `private` and `public`.
+- The legacy role, user and scope checks apply these same lifecycle rules. A malformed identity or missing scope cannot act as a global grant. An explicitly global role still participates in legacy lookups unless you select `onlyScoped`.
+- Pass `includeAssigned: true` to receive each row's `assigned` list alongside its effective `roles`. Display assigned roles in an editor to avoid turning inherited permissions into independent grants. Always authorize using the effective grants and a current membership.
 
 Pass a MongoDB client session to the assignment methods when a membership change and its grants must commit together. Use the same client for the database and session. The application controls commit and rollback.
 
@@ -150,6 +152,8 @@ await client.withSession(session => session.withTransaction(async () => {
   if (!grants.some(row => row.roles.includes('writer'))) throw new Error('Missing writer grant');
 }));
 ```
+
+Use `setUserRolesAsync` with a session for hierarchical changes. For an editor that already supplies an authorized flat permission list, use `replaceScopedRoleAssignmentsAsync({ userId, scope, roleIds, session })` inside a transaction. This replaces only that user's active grants in a single non-null scope. An empty array removes them. It never expands parent roles. The caller must check current permissions, validate each project role, serialize conflicting membership changes and update the membership with the same session. Retired rows and unrelated grants remain intact. A unique-index conflict aborts the operation.
 
 ## Running the tests
 

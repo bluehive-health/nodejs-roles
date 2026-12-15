@@ -119,3 +119,84 @@ test('assignments, inherited roles, reads and scope removal participate in calle
     assert.equal(await assignments.countDocuments(), 1);
   });
 });
+
+test('direct permissions remain separate from inherited ones during a directory read', async () => {
+  await assignments.insertOne(assignment());
+  assert.deepEqual(await roles.getActiveRoleAssignmentsAsync({
+    scopes: ['workspace-a'], userIds: ['alice'], includeAssigned: true,
+  }), [{ userId: 'alice', scope: 'workspace-a', roles: ['writer', 'reader'], assigned: ['writer'] }]);
+});
+
+test('legacy checks ignore inactive rows, ambiguous users and missing or malformed scopes', async () => {
+  await assignments.insertMany([
+    assignment({ active: false }), assignment({ deletedAt: new Date() }), assignment({ revokedAt: new Date() }),
+    assignment({ user: [{ _id: 'alice' }] }), assignment({ user: { _id: ['alice'] } }),
+    assignment({ scope: ['workspace-a'] }), assignment({ scope: null, disabled: true }),
+    { user: { _id: 'alice' }, role: { _id: 'reader' }, inheritedRoles: [{ _id: 'reader' }] },
+  ]);
+  for (const options of ['workspace-a', { anyScope: true }, null]) {
+    assert.equal(await roles.userIsInRoleAsync('alice', 'reader', options), false);
+    assert.deepEqual(await roles.getRolesForUserAsync('alice', options), []);
+  }
+  assert.deepEqual(await roles.getUsersInRoleAsync('reader', { anyScope: true }), []);
+  assert.deepEqual(await roles.getScopesForUserAsync('alice'), []);
+  await assignments.insertOne(assignment({ scope: null }));
+  assert.deepEqual(await roles.getUsersInRoleAsync('reader', 'workspace-a'), ['alice']);
+  assert.equal(await roles.userIsInRoleAsync('alice', 'reader', 'workspace-a'), true);
+  assert.deepEqual(await roles.getRolesForUserAsync('alice', { scope: 'workspace-a', onlyScoped: true }), []);
+});
+
+test('replacing grants requires one exact workspace and a live transaction', async () => {
+  const command = { scope: 'workspace-a', userId: 'alice', roleIds: ['viewer'] };
+  await assignments.insertOne(assignment());
+  for (const invalid of [
+    {}, { session: {} }, { scope: null }, { scope: ['workspace-a'] }, { userId: ['alice'] },
+    { roleIds: 'viewer' }, { roleIds: [''] }, { roleIds: [{ _id: 'reader' }] },
+  ]) await assert.rejects(roles.replaceScopedRoleAssignmentsAsync({ ...command, ...invalid }));
+  assert.equal(await assignments.countDocuments(), 1);
+});
+
+test('the exact editor selection changes atomically without touching other grants', async (t) => {
+  const hello = await db.command({ hello: 1 });
+  if (!hello.setName && hello.msg !== 'isdbgrid') return t.skip('Transactions require a replica set or mongos');
+  const unchanged = [
+    assignment({ scope: null }), assignment({ scope: 'elsewhere' }), assignment({ revokedAt: new Date() }),
+    assignment({ scope: ['workspace-a'] }), assignment({ user: { _id: 'bob' } }), assignment({ user: [{ _id: 'alice' }] }),
+  ];
+  await assignments.insertMany([...unchanged, assignment()]);
+  const original = await assignments.find().toArray();
+  const selector = { scope: 'workspace-a', userId: 'alice' };
+  const read = session => roles.getActiveRoleAssignmentsAsync({ scopes: ['workspace-a'], userIds: ['alice'], session });
+  await client.withSession(async session => {
+    session.startTransaction();
+    await roles.replaceScopedRoleAssignmentsAsync({ ...selector, roleIds: ['reader', 'reader'], session });
+    assert.deepEqual(await read(session), [{ ...selector, roles: ['reader'] }]);
+    assert.deepEqual(await read(), [{ ...selector, roles: ['writer', 'reader'] }]);
+    await session.abortTransaction();
+    assert.deepEqual(await assignments.find().toArray(), original);
+    await session.withTransaction(async () => {
+      await roles.replaceScopedRoleAssignmentsAsync({ ...selector, roleIds: [], session });
+    });
+    assert.deepEqual(await read(), []);
+    assert.deepEqual(await assignments.find().toArray(), unchanged);
+  });
+});
+
+test('a failed hierarchy change restores all active grants, including the original parent', async (t) => {
+  const hello = await db.command({ hello: 1 });
+  if (!hello.setName && hello.msg !== 'isdbgrid') return t.skip('Transactions require a replica set or mongos');
+  const scope = 'workspace-a';
+  await assignments.insertMany([assignment(), assignment({ role: { _id: 'viewer' }, revokedAt: new Date() })]);
+  const original = await assignments.find().toArray();
+  await client.withSession(async session => {
+    await assert.rejects(session.withTransaction(async () => {
+      await roles.setUserRolesAsync('alice', ['viewer'], { scope, session });
+      assert.equal(await roles.userIsInRoleAsync('alice', 'viewer', { scope, session }), true);
+      assert.deepEqual(await roles.getRolesForUserAsync('alice', { scope, session }), ['viewer']);
+      await roles.removeUsersFromRolesAsync('alice', 'viewer', { scope, session });
+      assert.equal(await roles.userIsInRoleAsync('alice', 'viewer', { scope, session }), false);
+      await roles.addUsersToRolesAsync('alice', 'unknown', { scope, session });
+    }), /does not exist/);
+    assert.deepEqual(await assignments.find().toArray(), original);
+  });
+});
